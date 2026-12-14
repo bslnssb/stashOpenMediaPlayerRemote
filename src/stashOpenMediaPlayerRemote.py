@@ -1,10 +1,52 @@
 import json
-import re
-import log
-import sys
-import subprocess
 import os
+import re
+import subprocess
+import sys
+import tempfile
 from urllib.parse import unquote
+
+# log.py 随插件包一起分发。Stash 卸载/更新插件时会先删掉 log.py 再装回，
+# 中途失败就留下「有 .js/.py 但没有 log.py」的半残目录；此时 import 失败
+# 会让整个后端在启动瞬间崩掉（ModuleNotFoundError: No module named 'log'），
+# 按钮点了完全没反应。日志缺失不应该让插件功能失效，所以这里兜底。
+try:
+    import log
+except Exception:  # pragma: no cover - 只在插件目录不完整时触发
+    class _FallbackLog:
+        """最小可用日志器：沿用 Stash 约定的 SOH + 级别字符 + STX 前缀写 stderr。"""
+
+        @staticmethod
+        def _emit(level_char, message):
+            try:
+                for line in str(message).split("\n"):
+                    print(
+                        "\x01{}\x02 {}".format(level_char, line),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            except Exception:
+                pass
+
+        def trace(self, m):
+            self._emit("t", m)
+
+        def debug(self, m):
+            self._emit("d", m)
+
+        def info(self, m):
+            self._emit("i", m)
+
+        def warning(self, m):
+            self._emit("w", m)
+
+        def error(self, m):
+            self._emit("e", m)
+
+    log = _FallbackLog()
+    log.warning(
+        "log.py is missing (incomplete plugin install); using the built-in fallback logger"
+    )
 
 
 def read_plugin_input():
@@ -19,10 +61,18 @@ def read_plugin_input():
     json.loads 抛 ``JSONDecodeError: Invalid \\escape``，进程 exit 1，
     播放器永远不会被启动。
 
-    正确做法：直接读 stdin 的**原始字节**并按 UTF-8 解码。
+    正确做法：避开文本层，用 ``sys.stdin.buffer.read()`` 直接读**原始字节**，
+    再按 UTF-8 解码。
     保留正则兜底只是为了兼容确实存在非法转义的旧版 / 手工输入。
     """
-    raw_bytes = sys.stdin.buffer.read()
+    # pythonw / 被包装过的解释器下 sys.stdin 可能是 None，
+    # 直接访问 .buffer 会 AttributeError（看不出是配置问题还是输入问题）。
+    stream = getattr(sys.stdin, "buffer", None)
+    raw_bytes = stream.read() if stream is not None else b""
+    if not raw_bytes.strip():
+        log.error("No plugin input received on stdin (empty payload)")
+        sys.exit(1)
+
     raw = raw_bytes.decode("utf-8", errors="replace")
 
     try:
@@ -38,18 +88,40 @@ def read_plugin_input():
         try:
             return json.loads(fixed)
         except Exception:
-            # 留一份现场，方便以后排查别的序列化问题
+            # 留一份现场，方便以后排查别的序列化问题。
+            # 用系统临时目录，不再写死 C:\temp（Docker/Linux 上那个路径不存在）。
+            dump = os.path.join(
+                tempfile.gettempdir(), "stash_plugin_input_error.txt"
+            )
             try:
-                with open(
-                    r"C:\temp\stash_plugin_input_error.txt",
-                    "w",
-                    encoding="utf-8",
-                    errors="replace",
-                ) as f:
+                with open(dump, "w", encoding="utf-8", errors="replace") as f:
                     f.write(raw)
+                log.error("Unparsable plugin input dumped to: {}".format(dump))
             except OSError:
                 pass
             raise
+
+
+def resolve_path(value):
+    """按需还原百分号编码，而不是无脑 unquote。
+
+    网页端传的是 ``encodeURIComponent(path)``，后端要解码；但同一个任务也可能
+    被别的客户端/旧版前端用**原始路径**直接调用。原始路径本身就是合法文件名，
+    无条件 unquote 会把文件名里的 ``%41``、``%20`` 这类字面量改坏
+    （例如 ``120%41.mp4`` 变成 ``120A.mp4``，于是打不开）。
+
+    规则：谁在磁盘上真实存在就用谁；都不存在时退回「解码后」以兼容旧前端。
+    """
+    if not value:
+        return value
+    decoded = unquote(value)
+    if decoded == value:
+        return value
+    if os.path.exists(value):
+        return value
+    if os.path.exists(decoded):
+        return decoded
+    return decoded
 
 
 json_input = read_plugin_input()
@@ -63,41 +135,48 @@ log.info(json.dumps({"args": args}, indent=2, ensure_ascii=False))
 if name == "mediaplayer":
     mediaplayer_path = args.get("mediaPlayerPath", "") or ""
     path = args.get("path", "") or ""
-    file_url_prefix_mode = args.get("fileUrlPrefixMode")
 
-    if file_url_prefix_mode is None or file_url_prefix_mode == "undefined":
-        file_url_prefix_mode = "auto"
+    # 前端经 encodeURIComponent 编码传递，这里按需还原（见 resolve_path）
+    mediaplayer_path = resolve_path(mediaplayer_path)
+    path = resolve_path(path)
 
-    # 前端将路径经 encodeURIComponent 编码传递, 此处解码还原为真实路径
-    # (早期为绕开 stdin 编码问题而加；保留以兼容旧前端/特殊字符)
-    mediaplayer_path = unquote(mediaplayer_path)
-    path = unquote(path)
-
-    log.debug(f"mediaplayer_path: {mediaplayer_path}")
-    log.debug(f"fileUrlPrefixMode: {file_url_prefix_mode}")
-    log.debug(f"{name}: {path}")
+    log.debug("mediaplayer_path: {}".format(mediaplayer_path))
+    log.debug("{}: {}".format(name, path))
 
     if not mediaplayer_path or not path:
         log.error(
-            f"Missing player or media path: player={mediaplayer_path!r} path={path!r}"
+            "Missing player or media path: player={!r} path={!r}".format(
+                mediaplayer_path, path
+            )
         )
         sys.exit(1)
 
-    # Check if media player path exists
+    # 播放器不存在是配置错误，直接失败退出：
+    # 原实现只 warning 然后继续 Popen，异常被吞、进程仍 exit 0，
+    # Stash 侧看起来「任务成功」，用户只看到「点了没反应」。
     if not os.path.exists(mediaplayer_path):
-        log.warning(f"Media player not found at: {mediaplayer_path}")
-        log.info(
-            "If running Stash in a Docker container, ensure the media player path is valid "
-            "in the container environment, or use a remote playback method."
+        log.error(
+            "Media player not found at: {}. Fix the Media Player Path setting "
+            "(for Docker/remote setups enable Use Remote Protocol Handler instead).".format(
+                mediaplayer_path
+            )
         )
+        sys.exit(1)
+
+    # 文件不存在不阻断：路径映射到别的机器/挂载点很常见，交给播放器报错
+    if not os.path.exists(path):
+        log.warning("Media file not found on this machine: {}".format(path))
 
     try:
-        log.debug(f"Attempting to launch: {mediaplayer_path} {path}")
+        log.debug("Attempting to launch: {} {}".format(mediaplayer_path, path))
         subprocess.Popen([mediaplayer_path, path])
         log.info("Media player launched successfully")
     except FileNotFoundError as e:
-        log.error(f"Media player executable not found: {e}")
+        log.error("Media player executable not found: {}".format(e))
+        sys.exit(1)
     except OSError as e:
-        log.error(f"Failed to launch media player: {e}")
+        log.error("Failed to launch media player: {}".format(e))
+        sys.exit(1)
     except Exception as e:
-        log.error(f"Unexpected error launching media player: {e}")
+        log.error("Unexpected error launching media player: {}".format(e))
+        sys.exit(1)

@@ -1,14 +1,63 @@
 diff --git a/src/stashOpenMediaPlayerRemote.py b/src/stashOpenMediaPlayerRemote.py
-index 182dadc..544dd31 100644
+index 182dadc..86007f6 100644
 --- a/src/stashOpenMediaPlayerRemote.py
 +++ b/src/stashOpenMediaPlayerRemote.py
-@@ -4,28 +4,59 @@ import sys
- import subprocess
+@@ -1,38 +1,187 @@
+ import json
+-import log
+-import sys
+-import subprocess
  import os
- 
--json_input = json.loads(sys.stdin.read())
--name = json_input['args']['name']
--log.info(json.dumps(json_input, indent=2))
++import re
++import subprocess
++import sys
++import tempfile
++from urllib.parse import unquote
++
++# log.py ships inside the plugin package. Updating/uninstalling a plugin makes
++# Stash delete the package files and copy them back; when that fails halfway the
++# folder is left with the .js/.py but without log.py, and a plain `import log`
++# then kills the backend at start-up (ModuleNotFoundError: No module named
++# 'log'), so the button does absolutely nothing. A missing logger must not
++# disable playback, so fall back to a minimal built-in one.
++try:
++    import log
++except Exception:  # pragma: no cover - only when the package is incomplete
++    class _FallbackLog:
++        """Minimal logger writing Stash's SOH + level + STX lines to stderr."""
++
++        @staticmethod
++        def _emit(level_char, message):
++            try:
++                for line in str(message).split("\n"):
++                    print(
++                        "\x01{}\x02 {}".format(level_char, line),
++                        file=sys.stderr,
++                        flush=True,
++                    )
++            except Exception:
++                pass
++
++        def trace(self, m):
++            self._emit("t", m)
++
++        def debug(self, m):
++            self._emit("d", m)
++
++        def info(self, m):
++            self._emit("i", m)
++
++        def warning(self, m):
++            self._emit("w", m)
++
++        def error(self, m):
++            self._emit("e", m)
++
++    log = _FallbackLog()
++    log.warning(
++        "log.py is missing (incomplete plugin install); using the built-in fallback logger"
++    )
++
 +
 +def read_plugin_input():
 +    """Read Stash's plugin input JSON as UTF-8, independent of the OS code page.
@@ -22,10 +71,87 @@ index 182dadc..544dd31 100644
 +    escaped path separator into a lone backslash and makes json.loads fail
 +    with "Invalid \\escape", so the plugin exits before launching anything.
 +
-+    Reading the raw bytes and decoding them explicitly avoids the locale.
++    Reading the raw bytes and decoding them explicitly avoids the locale
++    (``sys.stdin.buffer.read()`` on the byte stream below).
 +    """
-+    raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
-+    return json.loads(raw)
++    # sys.stdin can be None under pythonw or a wrapped interpreter; touching
++    # .buffer there raises AttributeError, which hides the real cause.
++    stream = getattr(sys.stdin, "buffer", None)
++    raw_bytes = stream.read() if stream is not None else b""
++    if not raw_bytes.strip():
++        log.error("No plugin input received on stdin (empty payload)")
++        sys.exit(1)
+ 
+-json_input = json.loads(sys.stdin.read())
+-name = json_input['args']['name']
+-log.info(json.dumps(json_input, indent=2))
+-
+-if name == 'mediaplayer':
+-    mediaplayer_path = json_input['args']['mediaPlayerPath']
+-    path = json_input['args']['path']
+-    # Handle fileUrlPrefixMode default
+-    file_url_prefix_mode = json_input['args'].get('fileUrlPrefixMode')
+-
+-    if file_url_prefix_mode is None or file_url_prefix_mode == 'undefined':
+-        file_url_prefix_mode = 'auto'
+-        
+-    log.debug(f"mediaplayer_path: {mediaplayer_path}")
+-    log.debug(f"fileUrlPrefixMode: {file_url_prefix_mode}")
+-    log.debug(f"{name}: {path}")
+-    
+-    # Check if media player path exists
++    raw = raw_bytes.decode("utf-8", errors="replace")
++
++    try:
++        return json.loads(raw)
++    except json.JSONDecodeError:
++        # Repair only lone backslashes that are not a valid JSON escape;
++        # valid pairs (\\, \", \uXXXX ...) are preserved untouched.
++        fixed = re.sub(
++            r'\\(?:\\|["/bfnrtu])|\\',
++            lambda m: m.group(0) if len(m.group(0)) == 2 else r"\\",
++            raw,
++        )
++        try:
++            return json.loads(fixed)
++        except Exception:
++            # Keep the raw payload for later diagnosis. Use the system temp
++            # directory instead of the hard-coded C:\temp, which does not
++            # exist inside Docker containers or on Linux/macOS.
++            dump = os.path.join(
++                tempfile.gettempdir(), "stash_plugin_input_error.txt"
++            )
++            try:
++                with open(dump, "w", encoding="utf-8", errors="replace") as f:
++                    f.write(raw)
++                log.error("Unparsable plugin input dumped to: {}".format(dump))
++            except OSError:
++                pass
++            raise
++
++
++def resolve_path(value):
++    """Undo percent-encoding only when it is actually needed.
++
++    The web UI sends ``encodeURIComponent(path)``, so the backend has to
++    decode. The same task can also be invoked with a raw path (older bundles,
++    other clients), and a raw path is a legitimate file name: decoding it
++    unconditionally rewrites a literal ``%41``/``%20`` in the name
++    (``120%41.mp4`` becomes ``120A.mp4``) and the player opens nothing.
++
++    Rule: prefer whichever form exists on disk; when neither does, fall back
++    to the decoded form for compatibility with the encoded front-end.
++    """
++    if not value:
++        return value
++    decoded = unquote(value)
++    if decoded == value:
++        return value
++    if os.path.exists(value):
++        return value
++    if os.path.exists(decoded):
++        return decoded
++    return decoded
 +
 +
 +json_input = read_plugin_input()
@@ -35,48 +161,62 @@ index 182dadc..544dd31 100644
 +# Only log args. The original logged the whole server_connection object,
 +# which contains the session cookie and other credentials.
 +log.info(json.dumps({"args": args}, indent=2, ensure_ascii=False))
- 
- if name == 'mediaplayer':
--    mediaplayer_path = json_input['args']['mediaPlayerPath']
--    path = json_input['args']['path']
--    # Handle fileUrlPrefixMode default
--    file_url_prefix_mode = json_input['args'].get('fileUrlPrefixMode')
++
++if name == "mediaplayer":
 +    mediaplayer_path = args.get("mediaPlayerPath", "") or ""
 +    path = args.get("path", "") or ""
-+    file_url_prefix_mode = args.get("fileUrlPrefixMode")
- 
-     if file_url_prefix_mode is None or file_url_prefix_mode == 'undefined':
-         file_url_prefix_mode = 'auto'
--        
 +
-     log.debug(f"mediaplayer_path: {mediaplayer_path}")
-     log.debug(f"fileUrlPrefixMode: {file_url_prefix_mode}")
-     log.debug(f"{name}: {path}")
--    
++    # The web UI percent-encodes both values; decode only when needed.
++    mediaplayer_path = resolve_path(mediaplayer_path)
++    path = resolve_path(path)
++
++    log.debug("mediaplayer_path: {}".format(mediaplayer_path))
++    log.debug("{}: {}".format(name, path))
 +
 +    if not mediaplayer_path or not path:
 +        log.error(
-+            f"Missing player or media path: player={mediaplayer_path!r} path={path!r}"
++            "Missing player or media path: player={!r} path={!r}".format(
++                mediaplayer_path, path
++            )
 +        )
 +        sys.exit(1)
 +
-     # Check if media player path exists
++    # A missing player is a configuration error: fail immediately. The old
++    # code only warned and then let Popen raise, but swallowed the exception
++    # and still exited 0, so Stash reported success while nothing opened.
      if not os.path.exists(mediaplayer_path):
-         log.warning(f"Media player not found at: {mediaplayer_path}")
+-        log.warning(f"Media player not found at: {mediaplayer_path}")
 -        log.info("If running Stash in a Docker container, ensure the media player path is valid in the container environment, or use a remote playback method.")
 -    
-+        log.info(
-+            "If running Stash in a Docker container, ensure the media player path is valid "
-+            "in the container environment, or use a remote playback method."
++        log.error(
++            "Media player not found at: {}. Fix the Media Player Path setting "
++            "(for Docker/remote setups enable Use Remote Protocol Handler instead).".format(
++                mediaplayer_path
++            )
 +        )
++        sys.exit(1)
++
++    # A missing media file is not fatal: the path is often mapped to another
++    # machine or mount point; let the player report it.
++    if not os.path.exists(path):
++        log.warning("Media file not found on this machine: {}".format(path))
 +
      try:
-         log.debug(f"Attempting to launch: {mediaplayer_path} {path}")
+-        log.debug(f"Attempting to launch: {mediaplayer_path} {path}")
++        log.debug("Attempting to launch: {} {}".format(mediaplayer_path, path))
          subprocess.Popen([mediaplayer_path, path])
-@@ -35,4 +66,4 @@ if name == 'mediaplayer':
+         log.info("Media player launched successfully")
+     except FileNotFoundError as e:
+-        log.error(f"Media player executable not found: {e}")
++        log.error("Media player executable not found: {}".format(e))
++        sys.exit(1)
      except OSError as e:
-         log.error(f"Failed to launch media player: {e}")
+-        log.error(f"Failed to launch media player: {e}")
++        log.error("Failed to launch media player: {}".format(e))
++        sys.exit(1)
      except Exception as e:
 -        log.error(f"Unexpected error launching media player: {e}")
 \ No newline at end of file
-+        log.error(f"Unexpected error launching media player: {e}")
++        log.error("Unexpected error launching media player: {}".format(e))
++        sys.exit(1)
+\ No newline at end of file

@@ -44,6 +44,25 @@
         }
     }
 
+    // encodeURI() 不会转义 # ? % 等字符，文件名里带 # 时
+    // "file:///I:/片名 #2.mp4" 里 # 之后会被当成 URL 片段丢弃，
+    // VLC / mpc 拿到的是不存在的路径，表现为"点了没反应"。
+    // 这里逐段用 encodeURIComponent 编码，只把盘符里的冒号保留成字面量。
+    function encodePathForUrl(slashPath) {
+        return slashPath
+            .split('/')
+            .map(function (segment, index) {
+                const encoded = encodeURIComponent(segment);
+
+                if (index === 0 && /^[A-Za-z]:$/.test(segment)) {
+                    return encoded.replace(/%3A/i, ':');
+                }
+
+                return encoded;
+            })
+            .join('/');
+    }
+
     function isLikelyWindowsPlayer(mediaPlayerPath) {
         const p = (mediaPlayerPath || '').trim();
         return /^[A-Za-z]:\\/.test(p) || p.includes('\\');
@@ -59,11 +78,15 @@
             };
         }
 
-        const decodedRaw = safeDecodeURIComponent(raw);
+        // 不做整体百分号解码：GraphQL / DOM 文本给出的是真实文件路径，
+        // 盲目 decodeURIComponent 会把文件名里字面的 %41、%20 改成 A、空格
+        // （例如 "120%41.mp4" → "120A.mp4"），打开的就是不存在的文件；
+        // URL 里整体解码还会把 %23 变成 #，其后的路径被当成片段丢掉。
+        // 只在使用 URL 解析后的 pathname 上解码（见下）。
 
-        if (/^file:\/\//i.test(decodedRaw)) {
+        if (/^file:\/\//i.test(raw)) {
             try {
-                const url = new URL(decodedRaw);
+                const url = new URL(raw);
                 const host = url.hostname;
                 const pathname = safeDecodeURIComponent(
                     url.pathname || ''
@@ -78,7 +101,7 @@
                             ? uncSlash.replace(/\//g, '\\')
                             : uncSlash,
                         fileUrl:
-                            `file:${encodeURI(uncSlash)}`
+                            `file:${encodePathForUrl(uncSlash)}`
                     };
                 }
 
@@ -92,7 +115,7 @@
                             ? localPath.replace(/\//g, '\\')
                             : localPath,
                         fileUrl:
-                            `file:///${encodeURI(
+                            `file:///${encodePathForUrl(
                                 localPath.replace(/\\/g, '/')
                             )}`
                     };
@@ -101,16 +124,16 @@
                 return {
                     nativePath: localPath,
                     fileUrl:
-                        `file://${encodeURI(localPath)}`
+                        `file://${encodePathForUrl(localPath)}`
                 };
             } catch (e) {
                 // ignore
             }
         }
 
-        if (/^smb:\/\//i.test(decodedRaw)) {
+        if (/^smb:\/\//i.test(raw)) {
             try {
-                const url = new URL(decodedRaw);
+                const url = new URL(raw);
 
                 const uncSlash =
                     `//${url.hostname}${safeDecodeURIComponent(url.pathname || '')}`;
@@ -120,16 +143,16 @@
                         ? uncSlash.replace(/\//g, '\\')
                         : uncSlash,
                     fileUrl:
-                        `file:${encodeURI(uncSlash)}`
+                        `file:${encodePathForUrl(uncSlash)}`
                 };
             } catch (e) {
                 // ignore
             }
         }
 
-        if (/^(\\\\|\/\/)/.test(decodedRaw)) {
+        if (/^(\\\\|\/\/)/.test(raw)) {
             const uncSlash =
-                decodedRaw
+                raw
                     .replace(/^\\\\/, '//')
                     .replace(/\\/g, '/');
 
@@ -138,32 +161,32 @@
                     ? uncSlash.replace(/\//g, '\\')
                     : uncSlash,
                 fileUrl:
-                    `file:${encodeURI(uncSlash)}`
+                    `file:${encodePathForUrl(uncSlash)}`
             };
         }
 
-        if (/^[A-Za-z]:[\\/]/.test(decodedRaw)) {
+        if (/^[A-Za-z]:[\\/]/.test(raw)) {
             const slashPath =
-                decodedRaw.replace(/\\/g, '/');
+                raw.replace(/\\/g, '/');
 
             return {
-                nativePath: decodedRaw,
+                nativePath: raw,
                 fileUrl:
-                    `file:///${encodeURI(slashPath)}`
+                    `file:///${encodePathForUrl(slashPath)}`
             };
         }
 
-        if (decodedRaw.startsWith('/')) {
+        if (raw.startsWith('/')) {
             return {
-                nativePath: decodedRaw,
+                nativePath: raw,
                 fileUrl:
-                    `file://${encodeURI(decodedRaw)}`
+                    `file://${encodePathForUrl(raw)}`
             };
         }
 
         return {
-            nativePath: decodedRaw,
-            fileUrl: decodedRaw
+            nativePath: raw,
+            fileUrl: raw
         };
     }
 
@@ -294,6 +317,12 @@
         }
 
         if (useRemoteProtocol) {
+            // 协议处理器没装时浏览器只是"什么都不发生"，必须提前说清楚。
+            notify(
+                '正在通过本地协议处理器打开；若浏览器没有弹出提示，说明协议处理器未安装',
+                false
+            );
+
             window.location.href =
                 `stashopenmediaplayerremote://open?player=${encodeURIComponent(mediaPlayerPath)}&path=${encodeURIComponent(filePath)}`;
 

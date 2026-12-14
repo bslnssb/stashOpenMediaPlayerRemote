@@ -1,8 +1,152 @@
 diff --git a/src/stashOpenMediaPlayerRemote.js b/src/stashOpenMediaPlayerRemote.js
-index 2eb2167..7474204 100644
+index 2eb2167..72a99cd 100644
 --- a/src/stashOpenMediaPlayerRemote.js
 +++ b/src/stashOpenMediaPlayerRemote.js
-@@ -168,17 +168,28 @@
+@@ -44,6 +44,25 @@
+         }
+     }
+ 
++    // encodeURI() leaves '#', '?' and '%' untouched, so a file named
++    // "clip #2.mp4" becomes "file:///.../clip #2.mp4" where everything from
++    // '#' on is a URL fragment: the player is handed a path that does not
++    // exist. Encode each segment instead, keeping the drive colon literal.
++    function encodePathForUrl(slashPath) {
++        return slashPath
++            .split('/')
++            .map(function (segment, index) {
++                const encoded = encodeURIComponent(segment);
++
++                if (index === 0 && /^[A-Za-z]:$/.test(segment)) {
++                    return encoded.replace(/%3A/i, ':');
++                }
++
++                return encoded;
++            })
++            .join('/');
++    }
++
+     function isLikelyWindowsPlayer(mediaPlayerPath) {
+         const p = (mediaPlayerPath || '').trim();
+         return /^[A-Za-z]:\\/.test(p) || p.includes('\\');
+@@ -59,11 +78,16 @@
+             };
+         }
+ 
+-        const decodedRaw = safeDecodeURIComponent(raw);
++        // Do not percent-decode the whole value: GraphQL / DOM text already is
++        // a real file path, and decoding would rewrite a literal "%41" or
++        // "%20" inside a file name ("120%41.mp4" -> "120A.mp4"), pointing at
++        // a file that does not exist. Decoding a URL wholesale also turns %23
++        // into '#', dropping everything after it as a fragment. Only the
++        // pathname produced by URL parsing is decoded (below).
+ 
+-        if (/^file:\/\//i.test(decodedRaw)) {
++        if (/^file:\/\//i.test(raw)) {
+             try {
+-                const url = new URL(decodedRaw);
++                const url = new URL(raw);
+                 const host = url.hostname;
+                 const pathname = safeDecodeURIComponent(
+                     url.pathname || ''
+@@ -78,7 +102,7 @@
+                             ? uncSlash.replace(/\//g, '\\')
+                             : uncSlash,
+                         fileUrl:
+-                            `file:${encodeURI(uncSlash)}`
++                            `file:${encodePathForUrl(uncSlash)}`
+                     };
+                 }
+ 
+@@ -92,7 +116,7 @@
+                             ? localPath.replace(/\//g, '\\')
+                             : localPath,
+                         fileUrl:
+-                            `file:///${encodeURI(
++                            `file:///${encodePathForUrl(
+                                 localPath.replace(/\\/g, '/')
+                             )}`
+                     };
+@@ -101,16 +125,16 @@
+                 return {
+                     nativePath: localPath,
+                     fileUrl:
+-                        `file://${encodeURI(localPath)}`
++                        `file://${encodePathForUrl(localPath)}`
+                 };
+             } catch (e) {
+                 // ignore
+             }
+         }
+ 
+-        if (/^smb:\/\//i.test(decodedRaw)) {
++        if (/^smb:\/\//i.test(raw)) {
+             try {
+-                const url = new URL(decodedRaw);
++                const url = new URL(raw);
+ 
+                 const uncSlash =
+                     `//${url.hostname}${safeDecodeURIComponent(url.pathname || '')}`;
+@@ -120,16 +144,16 @@
+                         ? uncSlash.replace(/\//g, '\\')
+                         : uncSlash,
+                     fileUrl:
+-                        `file:${encodeURI(uncSlash)}`
++                        `file:${encodePathForUrl(uncSlash)}`
+                 };
+             } catch (e) {
+                 // ignore
+             }
+         }
+ 
+-        if (/^(\\\\|\/\/)/.test(decodedRaw)) {
++        if (/^(\\\\|\/\/)/.test(raw)) {
+             const uncSlash =
+-                decodedRaw
++                raw
+                     .replace(/^\\\\/, '//')
+                     .replace(/\\/g, '/');
+ 
+@@ -138,47 +162,58 @@
+                     ? uncSlash.replace(/\//g, '\\')
+                     : uncSlash,
+                 fileUrl:
+-                    `file:${encodeURI(uncSlash)}`
++                    `file:${encodePathForUrl(uncSlash)}`
+             };
+         }
+ 
+-        if (/^[A-Za-z]:[\\/]/.test(decodedRaw)) {
++        if (/^[A-Za-z]:[\\/]/.test(raw)) {
+             const slashPath =
+-                decodedRaw.replace(/\\/g, '/');
++                raw.replace(/\\/g, '/');
+ 
+             return {
+-                nativePath: decodedRaw,
++                nativePath: raw,
+                 fileUrl:
+-                    `file:///${encodeURI(slashPath)}`
++                    `file:///${encodePathForUrl(slashPath)}`
+             };
+         }
+ 
+-        if (decodedRaw.startsWith('/')) {
++        if (raw.startsWith('/')) {
+             return {
+-                nativePath: decodedRaw,
++                nativePath: raw,
+                 fileUrl:
+-                    `file://${encodeURI(decodedRaw)}`
++                    `file://${encodePathForUrl(raw)}`
+             };
+         }
+ 
+         return {
+-            nativePath: decodedRaw,
+-            fileUrl: decodedRaw
++            nativePath: raw,
++            fileUrl: raw
+         };
      }
  
      async function openMediaPlayerTask(path) {
@@ -41,7 +185,21 @@ index 2eb2167..7474204 100644
  
          const settings = {
              ...(plugins.stashOpenMediaPlayer || {}),
-@@ -295,6 +306,8 @@
+@@ -283,6 +318,13 @@
+         }
+ 
+         if (useRemoteProtocol) {
++            // Without the handler installed the browser simply does nothing,
++            // so say so up front.
++            notify(
++                'Opening through the local protocol handler; if the browser shows no prompt, the handler is not installed',
++                false
++            );
++
+             window.location.href =
+                 `stashopenmediaplayerremote://open?player=${encodeURIComponent(mediaPlayerPath)}&path=${encodeURIComponent(filePath)}`;
+ 
+@@ -295,6 +337,8 @@
                  plugin_id: "stashOpenMediaPlayerRemote",
                  task_name: "Open in Media Player",
                  args_map: {
@@ -50,7 +208,7 @@ index 2eb2167..7474204 100644
                      path: filePath,
                      mediaPlayerPath: mediaPlayerPath
                  }
-@@ -308,13 +321,21 @@
+@@ -308,13 +352,21 @@
      function getSceneFilePath() {
          const dd =
              getElementByXpath(
@@ -73,7 +231,7 @@ index 2eb2167..7474204 100644
          const link = dd.querySelector("a");
  
          if (link) {
-@@ -332,10 +353,79 @@
+@@ -332,10 +384,79 @@
              );
          }
  
@@ -113,7 +271,8 @@ index 2eb2167..7474204 100644
 +                );
 +                return null;
 +            }
-+
+ 
+-        return text || null;
 +            const json = await res.json();
 +            const files =
 +                json?.data?.findScene?.files || [];
@@ -146,8 +305,7 @@ index 2eb2167..7474204 100644
 +        } catch (e) {
 +            // ignore, fall through
 +        }
- 
--        return text || null;
++
 +        if (isError) {
 +            window.alert(message);
 +        } else {
@@ -156,7 +314,7 @@ index 2eb2167..7474204 100644
      }
  
      function ensureMediaPlayerToolbarButton() {
-@@ -372,14 +462,34 @@
+@@ -372,14 +493,34 @@
              async function (e) {
                  e.preventDefault();
  
@@ -198,7 +356,7 @@ index 2eb2167..7474204 100644
              }
          );
  
-@@ -422,12 +532,31 @@
+@@ -422,12 +563,31 @@
          }, 100);
      }
  
